@@ -38,7 +38,7 @@ class MigrationTransactionTest {
                 for (McaSnapshot.Chunk chunk : snapshot.chunks()) {
                     CompactRegion.Record stored = region.read(chunk.slot());
                     assertEquals(tag(chunk.slot()), decode(stored.payload(), stored.codec()));
-                    assertEquals(encode ? 2 : chunk.codec(), stored.codec());
+                    assertEquals(encode ? CompactRegion.CODEC_ZSTD : chunk.codec(), stored.codec());
                     if (!encode) assertArrayEquals(chunk.payload(), stored.payload());
                 }
                 for (int slot = 0; slot < 1024; slot++) assertEquals(snapshot.timestamps()[slot], region.timestamp(slot));
@@ -515,15 +515,7 @@ class MigrationTransactionTest {
         return bytes.toByteArray();
     }
     private static CompoundTag decode(byte[] bytes, int codec) throws IOException {
-        InputStream raw = new ByteArrayInputStream(bytes);
-        InputStream stream = switch (codec) {
-            case 1 -> new GZIPInputStream(raw);
-            case 2 -> new InflaterInputStream(raw);
-            default -> raw;
-        };
-        try (var input = new DataInputStream(stream)) {
-            return ChunkCodec.decode(NbtIo.read(input, NbtAccounter.create(64L * 1024 * 1024)));
-        }
+        return MigrationTransaction.readNbt(bytes, codec, null, null);
     }
     private static void flip(Path path, long offset) throws IOException {
         try (var file = new RandomAccessFile(path.toFile(), "rw")) {

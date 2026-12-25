@@ -137,6 +137,39 @@ class MigrationGateTest {
         assertThrows(IOException.class, () -> MigrationGate.region(folder, 0, 0));
     }
 
+    @Test
+    void registeredChunkFoldersDeduplicatesAndFiltersNonChunkStorages() throws Exception {
+        Path chunkDir = Files.createDirectory(folder.resolve("bukkit-world"));
+        Path entityDir = Files.createDirectory(folder.resolve("entities"));
+        MigrationStorageAccess chunk1 = new MigrationStorageAccess() {
+            public Path chunksqueeze$migrationFolder() { return chunkDir; }
+            public boolean chunksqueeze$isChunkStorage() { return true; }
+            public void chunksqueeze$closeRegionForMigration(int x, int z) {}
+        };
+        MigrationStorageAccess chunk2 = new MigrationStorageAccess() {
+            public Path chunksqueeze$migrationFolder() { return chunkDir.resolve(".").normalize(); }
+            public boolean chunksqueeze$isChunkStorage() { return true; }
+            public void chunksqueeze$closeRegionForMigration(int x, int z) {}
+        };
+        MigrationStorageAccess entities = new MigrationStorageAccess() {
+            public Path chunksqueeze$migrationFolder() { return entityDir; }
+            public boolean chunksqueeze$isChunkStorage() { return false; }
+            public void chunksqueeze$closeRegionForMigration(int x, int z) {}
+        };
+        MigrationGate.register(chunk1);
+        MigrationGate.register(chunk2);
+        MigrationGate.register(entities);
+        try {
+            var folders = MigrationGate.registeredChunkFolders();
+            assertTrue(folders.contains(chunkDir.toAbsolutePath().normalize()));
+            assertFalse(folders.contains(entityDir.toAbsolutePath().normalize()));
+        } finally {
+            MigrationGate.unregister(chunk1);
+            MigrationGate.unregister(chunk2);
+            MigrationGate.unregister(entities);
+        }
+    }
+
     private static void await(CountDownLatch latch) throws IOException {
         try { if (!latch.await(5, TimeUnit.SECONDS)) throw new IOException("Test gate timeout"); }
         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new IOException(interrupted); }

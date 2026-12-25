@@ -2,6 +2,7 @@ package cn.star.chunksqueeze.migration;
 
 import cn.star.chunksqueeze.codec.ChunkCodec;
 import cn.star.chunksqueeze.codec.RegionStateDictionary;
+import cn.star.chunksqueeze.codec.ZstdDictionary;
 import cn.star.chunksqueeze.storage.CompactRegion;
 import com.google.gson.GsonBuilder;
 import net.minecraft.nbt.*;
@@ -77,16 +78,21 @@ public final class MigrationBenchmark {
             for (var chunk : original.chunks()) slots[chunk.slot()] = chunk;
             Path path = target.folder.resolve("r." + target.x + "." + target.z + ".cqs");
             try (CompactRegion compact = CompactRegion.open(path, target.x, target.z, false)) {
+                int dictCodec = compact.dictionaryCodec();
                 byte[] dictionaryBytes = compact.dictionary();
-                RegionStateDictionary dictionary = dictionaryBytes == null ? null : RegionStateDictionary.fromCompressed(dictionaryBytes);
-                for (int slot = 0; slot < 1024; slot++) {
-                    if (compact.timestamp(slot) != timestamps[slot]) throw new IOException("Timestamp differs");
-                    var record = compact.read(slot);
-                    if (slots[slot] == null) { if (record != null) throw new IOException("Unexpected chunk"); }
-                    else {
-                        if (record == null || !inflate(slots[slot].payload(), slots[slot].codec()).equals(
-                                MigrationTransaction.readNbt(record.payload(), record.codec(), dictionary))) throw new IOException("NBT differs");
-                        chunks++;
+                RegionStateDictionary stateDict = dictCodec == CompactRegion.DICT_CODEC_STATES && dictionaryBytes != null
+                        ? RegionStateDictionary.fromCompressed(dictionaryBytes) : null;
+                try (ZstdDictionary zstdDict = dictCodec == CompactRegion.DICT_CODEC_ZSTD && dictionaryBytes != null
+                        ? ZstdDictionary.fromCompressed(dictionaryBytes) : null) {
+                    for (int slot = 0; slot < 1024; slot++) {
+                        if (compact.timestamp(slot) != timestamps[slot]) throw new IOException("Timestamp differs");
+                        var record = compact.read(slot);
+                        if (slots[slot] == null) { if (record != null) throw new IOException("Unexpected chunk"); }
+                        else {
+                            if (record == null || !inflate(slots[slot].payload(), slots[slot].codec()).equals(
+                                    MigrationTransaction.readNbt(record.payload(), record.codec(), stateDict, zstdDict))) throw new IOException("NBT differs");
+                            chunks++;
+                        }
                     }
                 }
             }

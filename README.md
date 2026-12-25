@@ -4,16 +4,17 @@
 
 **Lossless compression for Minecraft terrain chunks to reduce world save size.**
 
-ChunkSqueeze is designed for modpacks and long-running worlds. It combines compact region storage, region-wide shared block state dictionaries, and exact section deduplication to reduce duplicate data and wasted disk allocation. It preserves block positions, all block state properties, lighting, biomes, and other mods' NBT data without relying on runtime block registry IDs.
+ChunkSqueeze is designed for modpacks and long-running worlds. It combines CQS v3 compact region storage, native Zstd-15 compression with region-wide immutable shared dictionaries, lossless heightmap delta encoding, and full backward compatibility with v1/v2 shared state dictionaries and exact section deduplication. It preserves block positions, all block state properties, lighting, biomes, and other mods' NBT data without relying on runtime block registry IDs.
 
 ## Features
 
-- **Compact region storage**: Uses `.cqs` files with 512-byte alignment to reduce the space wasted by vanilla MCA's 4 KiB allocation units.
-- **Region-wide shared state dictionaries**: Shares complete block states and their properties within each region, reducing duplication across chunks.
-- **Exact section deduplication**: Only deduplicates sections whose entire NBT contents are identical, preserving section height, lighting, biomes, and unknown fields.
-- **Background re-encoding**: Persists complete chunk data first, then uses a bounded number of background workers to optimize storage, reducing foreground save wait times. Background tasks cannot overwrite newer saves or deletions.
-- **Parallel migration of existing worlds**: Converts existing MCA regions through administrative commands, with progress reporting and safe cancellation. Players cannot join during migration.
-- **Integrity checks and failure protection**: Validates payloads, indexes, and file identities using copy-on-write and mirrored commits. Storage failures block further writes and prevent fallback to empty terrain.
+- **Compact region storage (CQS v3)**: Uses `.cqs` files with **64-byte** payload alignment (v1/v2 remain 512-byte aligned) to reduce space wasted by vanilla MCA's 4 KiB allocation units.
+- **Native Zstd-15 with 64 KiB shared immutable dictionary**: Bundles `zstd-jni:1.5.7-2` via `jarJar`. Foreground saves persist full standard NBT quickly with `zstd-3`. Once a region reaches 16 active chunks, a background worker samples outside the lock, trains an immutable 64 KiB Zstd dictionary, publishes it atomically, and upgrades remaining chunks to `codec 7` without dictionary write amplification.
+- **Lossless heightmap delta encoding**: Compresses standard 9-bit `long[37]` zero-padded `Heightmaps` into `chunksqueeze:heightmaps` (`CSH1`) using ZigZag varints, with a two-stage zero-gain fallback so chunks never grow.
+- **Backward compatibility**: Retains full support for legacy MCA and CQS v1/v2 shared state dictionaries and exact section deduplication via in-place decoding.
+- **Automatic compaction & fast foreground saves**: Lowers the `compactIfWasteful()` threshold to `max(256 KiB, fileSize / 12)` and compacts automatically after drained background batches; reuses compression buffers, maintains incremental in-memory indexes, and defers `trimTail()` to `flush()`/`close()`.
+- **Parallel migration & online upgrade**: Convert existing MCA regions with `/chunksqueeze migrate`, or safely upgrade legacy CQS v1/v2 regions to v3 with `/chunksqueeze upgrade`. Both share the maintenance lock, support progress reporting and safe cancellation, and use crash-safe journals (v1/v2) for deterministic recovery.
+- **Integrity checks and failure protection**: Validates payloads, indexes, single-frame boundaries, and file identities, and runs a Zstd native startup self-check. Uses copy-on-write and mirrored commits; storage or linkage errors fail explicitly instead of silently stalling or falling back to empty terrain.
 - **Offline conversion tools**: Includes Python tools to convert worlds to compact storage or restore them to standard MCA.
 
 The mod handles terrain chunk storage; entity and POI regions keep their original formats. Actual space savings depend on world contents. Sparse regions with only a few chunks may become larger because of fixed index overhead.
@@ -23,12 +24,16 @@ The mod handles terrain chunk storage; entity and POI regions keep their origina
 | Command | Purpose | Permission Level |
 |---|---|---:|
 | `/chunksqueeze status` | View storage statistics, background tasks, and the storage failure lock | 2 |
-| `/chunksqueeze migrate` | Start migration when no players are online | 4 |
+| `/chunksqueeze migrate` | Start MCA → CQS v3 migration when no players are online | 4 |
 | `/chunksqueeze migrate force` | Disconnect online players and start migration maintenance | 4 |
 | `/chunksqueeze migrate status` | View migration progress | 4 |
 | `/chunksqueeze migrate cancel` | Request safe cancellation, keeping completed migrations | 4 |
+| `/chunksqueeze upgrade` | Upgrade legacy CQS v1/v2 regions online to v3 when no players are online | 4 |
+| `/chunksqueeze upgrade force` | Disconnect online players and start upgrade maintenance | 4 |
+| `/chunksqueeze upgrade status` | View upgrade progress | 4 |
+| `/chunksqueeze upgrade cancel` | Request safe cancellation, keeping completed upgrades | 4 |
 
-Migration only processes terrain MCA files in dimensions currently loaded by the server. It does not bulk re-encode existing CQS files. The world is saved before migration. After each region is successfully verified and committed, **its original MCA and associated MCC files are deleted without an automatic backup**. Keep your own backup. Regions with no net space savings are skipped.
+Migration and upgrade are mutually exclusive and only process terrain regions in dimensions currently loaded by the server. The world is saved before execution. After each region is successfully verified and committed, **its original MCA/MCC files or legacy CQS backups are deleted without an automatic backup**. Keep your own backup. Migration skips regions with no net space savings; upgrade commits v1/v2 format conversions unconditionally (avoiding stuck legacy formats) and skips already up-to-date v3 regions.
 
 In singleplayer, `force` may shut down the integrated server when it disconnects the local player. Use the offline tools to convert singleplayer saves instead.
 
@@ -55,7 +60,7 @@ When a save returns, the complete chunk data has been persisted, but background 
 
 ## Offline Conversion and Uninstallation
 
-Stop the game or server before running the tools. Python 3.10+ is required, with no third-party dependencies. The destination directory must not already exist; the source directory is left unchanged.
+Stop the game or server before running the tools. Python 3.10+ is required. Standard MCA and legacy CQS v1/v2 restoration require **no third-party dependencies**; restoring **CQS v3 Zstd** regions lazily imports Python 3.14+ standard-library `compression.zstd` or the `zstandard` package (`pip install zstandard`). The destination directory must not already exist; the source directory is left unchanged.
 
 Convert a standard MCA world to CQS:
 
@@ -75,8 +80,9 @@ Do not modify world files with external programs while the server is running. If
 
 ## Validation and Performance
 
-- [Background re-encoding and fixed-sample tests](doc/BACKGROUND_REENCODING_0.6.0_EN.md)
-- [ATM10 production server comparison](doc/ATM_BACKGROUND_0.6.0_EN.md)
+- [0.7.0 changelog and CQS v3 benchmark summary (Chinese)](doc/CHANGELOG_0.7.0.md)
+- [Background re-encoding and fixed-sample tests (0.6.0)](doc/BACKGROUND_REENCODING_0.6.0_EN.md)
+- [ATM10 production server comparison (0.6.0)](doc/ATM_BACKGROUND_0.6.0_EN.md)
 - [NBT encoding specification](doc/FORMAT.md) · [CQS region format](doc/COMPACT_FORMAT.md)
 
 ## License

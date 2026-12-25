@@ -42,4 +42,25 @@ class RegionIntegrityTest {
         Files.write(file, new byte[8191]);
         assertThrows(IOException.class, () -> RegionIntegrity.validateHeader(file));
     }
+
+    @Test
+    void acceptsValidSpigot255ExtendedSectorAndRejectsOverlapOrExternal() throws Exception {
+        int realLen = 260 * 4096 - 10;
+        long totalSize = (2L + 260L) * 4096L;
+        Path file = directory.resolve("r.1.0.mca");
+        byte[] data = new byte[(int) totalSize];
+        ByteBuffer buf = ByteBuffer.wrap(data);
+        buf.putInt(0, (2 << 8) | 255);
+        buf.putInt(8192, realLen);
+        data[8196] = 2;
+        Files.write(file, data);
+        RegionIntegrity.validateHeader(file);
+
+        // 与扩展扇区（2..262）重叠的另一个槽位必须拒绝
+        buf.putInt(4, (100 << 8) | 1);
+        buf.putInt(100 * 4096, 100);
+        data[100 * 4096 + 4] = 2;
+        Files.write(file, data);
+        assertThrows(IOException.class, () -> RegionIntegrity.validateHeader(file));
+    }
 }

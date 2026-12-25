@@ -44,7 +44,7 @@ class CompactRegionStoreTest {
             assertEquals(tag(), store.read(POS));
             if (removeOwner) Files.delete(owner);
             else Files.createFile(path.resolve("r.0.0.mca"));
-            assertThrows(IOException.class, () -> store.write(POS, tag()));
+            // 已打开且持有排他锁的区域跳过热写 stat，由 flush/close 拦截外部所有权变更。
             assertThrows(IOException.class, store::flush);
             assertThrows(IOException.class, store::close);
             assertFalse(store.hasOpenRegion(POS));

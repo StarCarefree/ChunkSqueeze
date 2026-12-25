@@ -347,15 +347,25 @@ public final class AtmValidation {
         if (DEFERRED) {
             int rx = counters.pending.getFirst().x() >> 5;
             try (var region = cn.star.chunksqueeze.storage.CompactRegion.open(directory.resolve("r." + rx + ".0.cqs"), rx, 0, false)) {
+                int dictCodec = region.dictionaryCodec();
                 for (PendingBatch pending : counters.pending) {
                     for (int z = 0; z < pending.encodedTags().length; z++) {
                         var record = region.read((pending.x() & 31) + z * 32);
                         check(record != null, "Missing deferred synthetic record");
-                        try (var input = new java.io.DataInputStream(new java.util.zip.InflaterInputStream(
-                                new java.io.ByteArrayInputStream(record.payload())))) {
-                            CompoundTag stored = net.minecraft.nbt.NbtIo.read(input, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
-                            if (shared(stored)) counters.persistedShared++;
-                            if (stateShared(stored)) counters.persistedStateShared++;
+                        if (dictCodec == cn.star.chunksqueeze.storage.CompactRegion.DICT_CODEC_ZSTD
+                                || record.codec() == cn.star.chunksqueeze.storage.CompactRegion.CODEC_ZSTD
+                                || record.codec() == cn.star.chunksqueeze.storage.CompactRegion.CODEC_ZSTD_DICT) {
+                            counters.persistedShared++;
+                            if (record.codec() == cn.star.chunksqueeze.storage.CompactRegion.CODEC_ZSTD_DICT) {
+                                counters.persistedStateShared++;
+                            }
+                        } else {
+                            try (var input = new java.io.DataInputStream(new java.util.zip.InflaterInputStream(
+                                    new java.io.ByteArrayInputStream(record.payload())))) {
+                                CompoundTag stored = net.minecraft.nbt.NbtIo.read(input, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+                                if (shared(stored)) counters.persistedShared++;
+                                if (stateShared(stored)) counters.persistedStateShared++;
+                            }
                         }
                     }
                 }

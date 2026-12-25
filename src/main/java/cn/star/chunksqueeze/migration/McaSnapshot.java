@@ -77,17 +77,30 @@ public final class McaSnapshot {
             hash.update(header);
             ByteBuffer table = ByteBuffer.wrap(header);
             var spans = new ArrayList<long[]>();
+            long[] sectorCounts = new long[1024];
             for (int slot = 0; slot < 1024; slot++) {
                 timestamps[slot] = table.getInt(4096 + slot * 4);
                 int location = table.getInt(slot * 4);
                 if (location == 0) continue;
-                long start = (long) (location >>> 8) * 4096;
-                int count = location & 255;
-                long end = start + count * 4096L;
-                if (start < 8192 || count == 0 || end > (bytes + 4095) / 4096 * 4096 || start + 5 > bytes) {
+                long offset = Integer.toUnsignedLong(location >>> 8);
+                long start = offset * 4096L;
+                long count = location & 255;
+                if (start < 8192 || count == 0 || start + count * 4096L > (bytes + 4095) / 4096 * 4096 || start + 5 > bytes) {
                     throw new IOException("Invalid MCA location: " + slot);
                 }
-                spans.add(new long[]{start, end});
+                if (count == 255) {
+                    // 兼容 Spigot/Arclight 超过 1 MiB 的 255 扇区扩展长度。
+                    in.seek(start);
+                    int realLen = in.readInt();
+                    int flags = in.readUnsignedByte();
+                    if ((flags & 128) == 0 && realLen > 255 * 4096 - 4
+                            && realLen <= MAX_PAYLOAD
+                            && start + 4L + realLen <= bytes) {
+                        count = (realLen + 4L + 4095L) / 4096L;
+                    }
+                }
+                sectorCounts[slot] = count;
+                spans.add(new long[]{start, start + count * 4096L});
             }
             spans.sort(Comparator.comparingLong(span -> span[0]));
             long end = 8192;
@@ -98,12 +111,12 @@ public final class McaSnapshot {
             for (int slot = 0; slot < 1024; slot++) {
                 int location = table.getInt(slot * 4);
                 if (location == 0) continue;
-                in.seek((long) (location >>> 8) * 4096);
+                in.seek(Integer.toUnsignedLong(location >>> 8) * 4096L);
                 int length = in.readInt();
                 int flags = in.readUnsignedByte();
                 int codec = flags & 127;
                 boolean external = (flags & 128) != 0;
-                if (codec < 1 || codec > 3 || length < 1 || length > (location & 255) * 4096 - 4) {
+                if (codec < 1 || codec > 3 || length < 1 || length > sectorCounts[slot] * 4096L - 4) {
                     throw new IOException("Invalid MCA record: " + slot);
                 }
                 byte[] payload;

@@ -2,6 +2,7 @@ package cn.star.chunksqueeze.mixin;
 
 import cn.star.chunksqueeze.Config;
 import cn.star.chunksqueeze.codec.ChunkCodec;
+import cn.star.chunksqueeze.codec.HeightmapCodec;
 import cn.star.chunksqueeze.codec.SectionCodec;
 import cn.star.chunksqueeze.migration.MigrationGate;
 import cn.star.chunksqueeze.migration.MigrationStorageAccess;
@@ -45,17 +46,22 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
     @Shadow private RegionFile getRegionFile(ChunkPos pos) throws IOException { throw new AssertionError(); }
     @Unique private boolean chunksqueeze$marked;
     @Unique private boolean chunksqueeze$closed;
-    @Unique private CompactRegionStore chunksqueeze$compact;
+    @Unique private volatile CompactRegionStore chunksqueeze$compact;
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void chunksqueeze$register(RegionStorageInfo storageInfo, Path directory, boolean sync, CallbackInfo ci) {
         if (!info.type().startsWith("chunk")) return;
         try { MigrationGate.register(this); }
-        catch (IOException | RuntimeException failure) { throw StorageGuard.fail(folder.toString(), failure); }
+        catch (IOException | RuntimeException | LinkageError | AssertionError failure) {
+            throw StorageGuard.fail(folder.toString(), failure);
+        }
     }
 
     @Override
     public Path chunksqueeze$migrationFolder() { return folder; }
+
+    @Override
+    public boolean chunksqueeze$isChunkStorage() { return "chunk".equals(info.type()); }
 
     @Override
     public void chunksqueeze$closeRegionForMigration(int regionX, int regionZ) throws IOException {
@@ -71,8 +77,17 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
 
     @Unique
     private CompactRegionStore chunksqueeze$store() {
-        if (chunksqueeze$compact == null) chunksqueeze$compact = new CompactRegionStore(folder, BackgroundReencoder.current());
-        return chunksqueeze$compact;
+        CompactRegionStore store = chunksqueeze$compact;
+        if (store == null) {
+            synchronized (this) {
+                store = chunksqueeze$compact;
+                if (store == null) {
+                    store = new CompactRegionStore(folder, BackgroundReencoder.current());
+                    chunksqueeze$compact = store;
+                }
+            }
+        }
+        return store;
     }
 
     @Inject(method = "getRegionFile", at = @At(value = "NEW", target = "net/minecraft/world/level/chunk/storage/RegionFile"))
@@ -80,7 +95,9 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
         StorageGuard.check();
         if (!info.type().startsWith("chunk")) return;
         try { RegionIntegrity.validateHeader(folder.resolve("r." + pos.getRegionX() + "." + pos.getRegionZ() + ".mca")); }
-        catch (IOException | RuntimeException failure) { throw StorageGuard.fail(folder + " " + pos, failure); }
+        catch (IOException | RuntimeException | LinkageError | AssertionError failure) {
+            throw StorageGuard.fail(folder + " " + pos, failure);
+        }
     }
 
     @Inject(method = "write", at = @At("HEAD"), cancellable = true)
@@ -90,7 +107,7 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
         try (MigrationGate.Lease ignored = MigrationGate.region(folder, pos.getRegionX(), pos.getRegionZ())) {
             if (chunksqueeze$closed) throw new IOException("Region storage is closed");
             CompactRegionStore compact = chunksqueeze$store();
-            boolean existingCompact = compact.owns(pos);
+            boolean existingCompact = compact.hasOpenRegion(pos) || compact.owns(pos);
             if (existingCompact && !info.type().equals("chunk")) throw new IOException("Export compact regions before region recreation");
             boolean useCompact = existingCompact || (Config.compactRegions && info.type().equals("chunk") && !compact.hasMca(pos));
             if (useCompact) {
@@ -110,7 +127,7 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
                 else try (var output = region.getChunkDataOutputStream(pos)) { NbtIo.write(stored, output); }
             }
             ci.cancel();
-        } catch (IOException | RuntimeException failure) {
+        } catch (IOException | RuntimeException | LinkageError | AssertionError failure) {
             throw StorageGuard.fail(folder + " " + pos, failure);
         }
     }
@@ -118,7 +135,8 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
     @Unique
     private CompoundTag chunksqueeze$encode(CompoundTag original, boolean compact) throws IOException {
         if (original == null) return null;
-        if (original.contains(ChunkCodec.KEY) || original.contains(SectionCodec.KEY)) throw new IOException("Encoded NBT reached the write API");
+        if (original.contains(ChunkCodec.KEY) || original.contains(SectionCodec.KEY)
+                || original.contains(HeightmapCodec.KEY)) throw new IOException("Encoded NBT reached the write API");
         if (!original.contains("sections", Tag.TAG_LIST) || !original.contains("Status", Tag.TAG_STRING)
                 || (!compact && RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE)) return original;
         int unit = compact ? 512 : 4096;
@@ -135,7 +153,7 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
         if (chunksqueeze$marked) return;
         Files.createDirectories(folder);
         Files.writeString(folder.resolve("CHUNKSQUEEZE_FORMAT.txt"),
-                "ChunkSqueeze: state formats 1/2 / section format 1 / compact region formats 1/2. Keep the decoder installed.\n"
+                "ChunkSqueeze: state formats 1/2 / section format 1 / heightmaps format 1 / compact region formats 1/2/3. Keep the decoder installed.\n"
                         + "Do not open this world without ChunkSqueeze.\n"
                         + "Stop the server and use tools/restore_world.py to export a standard world before uninstalling.\n",
                 StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
@@ -150,31 +168,42 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
             if (chunksqueeze$closed) throw new IOException("Region storage is closed");
             CompactRegionStore compact = chunksqueeze$store();
             CompoundTag stored;
+            boolean fromCompact = false;
             if (compact.hasOpenRegion(pos) || (!regionCache.containsKey(ChunkPos.asLong(pos.getRegionX(), pos.getRegionZ())) && compact.owns(pos))) {
                 if (!info.type().equals("chunk")) throw new IOException("Export compact regions before region recreation");
                 stored = compact.read(pos);
+                fromCompact = true;
             } else if (!regionCache.containsKey(ChunkPos.asLong(pos.getRegionX(), pos.getRegionZ()))
                     && Config.compactRegions && info.type().equals("chunk") && !compact.hasMca(pos)) {
                 stored = null;
             } else {
                 RegionFile region = getRegionFile(pos);
-                boolean present = region.hasChunk(pos);
-                try (var stream = region.getChunkDataInputStream(pos)) {
-                    if (stream == null) {
-                        if (present) throw new IOException("Existing chunk record could not be read");
-                        stored = null;
-                    } else {
-                        stored = NbtIo.read(stream, NbtAccounter.unlimitedHeap());
+                // Arclight 在只读探测且 .mca 不存在时可能返回 null。
+                if (region == null) {
+                    stored = null;
+                } else {
+                    boolean present = region.hasChunk(pos);
+                    try (var stream = region.getChunkDataInputStream(pos)) {
+                        if (stream == null) {
+                            if (present) throw new IOException("Existing chunk record could not be read");
+                            stored = null;
+                        } else {
+                            stored = NbtIo.read(stream, NbtAccounter.unlimitedHeap());
+                        }
                     }
                 }
             }
             if (stored == null) cir.setReturnValue(null);
-            else {
-                CompoundTag decoded = SectionCodec.decode(stored, null);
-                if (stored.contains(ChunkCodec.KEY)) StorageGuard.decoded();
+            else if (fromCompact) {
+                cir.setReturnValue(stored);
+            } else {
+                boolean hasMarker = stored.contains(ChunkCodec.KEY) || stored.contains(HeightmapCodec.KEY);
+                CompoundTag decoded = SectionCodec.decodeInPlace(stored, null);
+                decoded = HeightmapCodec.decodeInPlace(decoded);
+                if (hasMarker) StorageGuard.decoded();
                 cir.setReturnValue(decoded);
             }
-        } catch (IOException | RuntimeException failure) {
+        } catch (IOException | RuntimeException | LinkageError | AssertionError failure) {
             throw StorageGuard.fail(folder + " " + pos, failure);
         }
     }
@@ -196,7 +225,9 @@ public abstract class RegionFileStorageMixin implements MigrationStorageAccess {
             if (chunksqueeze$compact != null && !StorageGuard.isFailed()) chunksqueeze$compact.flush();
             for (RegionFile region : regionCache.values()) region.flush();
             ci.cancel();
-        } catch (IOException | RuntimeException failure) { throw StorageGuard.fail(folder.toString(), failure); }
+        } catch (IOException | RuntimeException | LinkageError | AssertionError failure) {
+            throw StorageGuard.fail(folder.toString(), failure);
+        }
     }
 
     @Inject(method = "close", at = @At("HEAD"), cancellable = true)

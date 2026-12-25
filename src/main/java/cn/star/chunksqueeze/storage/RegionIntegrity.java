@@ -17,21 +17,33 @@ public final class RegionIntegrity {
             if (size == 0) return;
             if (size < 8192) throw new IOException("Truncated region header: " + path);
             long availableSectors = (size + 4095) / 4096;
-            var spans = new ArrayList<int[]>();
+            var spans = new ArrayList<long[]>();
             for (int slot = 0; slot < 1024; slot++) {
+                file.seek(slot * 4L);
                 int location = file.readInt();
                 if (location == 0) continue;
-                int offset = location >>> 8;
-                int count = location & 255;
-                if (offset < 2 || count == 0 || (long) offset + count > availableSectors
-                        || (long) offset * 4096 + 5 > size) {
+                long offset = Integer.toUnsignedLong(location >>> 8);
+                long count = location & 255;
+                if (offset < 2 || count == 0 || offset + count > availableSectors
+                        || offset * 4096 + 5 > size) {
                     throw new IOException("Invalid region location at slot " + slot + ": " + path);
                 }
-                spans.add(new int[]{offset, offset + count});
+                if (count == 255) {
+                    // 兼容 Spigot/Arclight 超过 1 MiB 的 255 扇区扩展长度。
+                    file.seek(offset * 4096);
+                    int realLen = file.readInt();
+                    int flags = file.readUnsignedByte();
+                    if ((flags & 128) == 0 && realLen > 255 * 4096 - 4
+                            && realLen <= CompactRegion.MAX_PAYLOAD
+                            && offset * 4096 + 4L + realLen <= size) {
+                        count = (realLen + 4L + 4095L) / 4096L;
+                    }
+                }
+                spans.add(new long[]{offset, offset + count});
             }
-            spans.sort(Comparator.comparingInt(span -> span[0]));
-            int previousEnd = 2;
-            for (int[] span : spans) {
+            spans.sort(Comparator.comparingLong(span -> span[0]));
+            long previousEnd = 2;
+            for (long[] span : spans) {
                 if (span[0] < previousEnd) throw new IOException("Overlapping region sectors: " + path);
                 previousEnd = span[1];
             }

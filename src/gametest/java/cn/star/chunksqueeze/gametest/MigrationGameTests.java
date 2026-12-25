@@ -89,6 +89,51 @@ public final class MigrationGameTests {
         }
     }
 
+    @GameTest(template = "empty", batch = "migration-upgrade", timeoutTicks = 400)
+    public static void cachedStorageUpgradesV1ToV3WithoutLosingQueuedWrites(GameTestHelper helper) throws Exception {
+        Path folder = Files.createTempDirectory("chunksqueeze-live-upgrade-");
+        CompoundTag first = tag(1);
+        Path cqs = folder.resolve("r.0.0.cqs");
+        try (cn.star.chunksqueeze.storage.CompactRegion r = cn.star.chunksqueeze.storage.CompactRegion.open(cqs, 0, 0, true)) {
+            var bytes = new ByteArrayOutputStream();
+            try (var output = new DataOutputStream(new DeflaterOutputStream(bytes))) { NbtIo.write(first, output); }
+            r.write(0, bytes.toByteArray(), 2, 42);
+            r.flush();
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(cqs.toFile(), "rw")) {
+            byte[] header = new byte[512];
+            raf.readFully(header);
+            java.nio.ByteBuffer.wrap(header).putInt(8, 1);
+            java.nio.ByteBuffer.wrap(header).putInt(20, 512);
+            var crc = new java.util.zip.CRC32();
+            crc.update(header, 0, 40);
+            crc.update(header, 44, 512 - 44);
+            java.nio.ByteBuffer.wrap(header).putInt(40, (int) crc.getValue());
+            raf.seek(0);
+            raf.write(header);
+        }
+        try (TestWorker worker = new TestWorker(folder)) {
+            check(first.equals(worker.loadAsync(POS).join().orElseThrow()), "Initial v1 cached read differs");
+            CqsSnapshot snapshot = MigrationGate.exclusive(() -> {
+                MigrationGate.evict(folder, 0, 0);
+                return CqsSnapshot.capture(folder, 0, 0);
+            });
+            check(snapshot.version() == 1, "Expected v1 snapshot");
+            var prepared = MigrationTransaction.prepareUpgrade(snapshot, new ChunkCodec.Options(0, false), () -> false);
+            var committed = MigrationGate.exclusive(() -> {
+                MigrationGate.evict(folder, 0, 0);
+                return MigrationTransaction.publishUpgrade(prepared, () -> false);
+            });
+            check(committed == MigrationTransaction.PublishResult.COMMITTED, "Online upgrade did not commit");
+            check(first.equals(worker.loadAsync(POS).join().orElseThrow()), "Cached worker did not read upgraded v3");
+        }
+        try (cn.star.chunksqueeze.storage.CompactRegion upgraded = cn.star.chunksqueeze.storage.CompactRegion.open(cqs, 0, 0, false)) {
+            check(upgraded.version() == 3, "Expected v3 after online upgrade");
+            check(upgraded.payloadUnit() == 64, "Expected 64B alignment after online upgrade");
+        }
+        helper.succeed();
+    }
+
     @GameTest(template = "empty", batch = "migration-command", timeoutTicks = 120000)
     public static void commandBlocksAdmissionAndReturnsToNormal(GameTestHelper helper) throws Exception {
         var server = helper.getLevel().getServer();
@@ -108,6 +153,16 @@ public final class MigrationGameTests {
         check(server.getPlayerList().getPlayerCount() == 0, "Final admission guard added a player");
         check(dispatcher.execute("chunksqueeze migrate cancel", source) == 1, "Waiting migration could not cancel");
         check(MigrationService.rejection(server) == null, "Cancelled maintenance stayed locked");
+        // 验证 upgrade 需要 op 4，且与 migrate 共用互斥维护锁。
+        try {
+            dispatcher.execute("chunksqueeze upgrade", source.withPermission(2));
+            throw new AssertionError("Level-2 operator could start upgrade maintenance");
+        } catch (CommandSyntaxException expected) { /* 升级需要权限等级 4。 */ }
+        check(dispatcher.execute("chunksqueeze upgrade", source) == 1, "Upgrade command did not start");
+        check(MigrationService.rejection(server).equals(server.getPlayerList().canPlayerLogin(address, profile)), "Upgrade maintenance allowed login");
+        check(dispatcher.execute("chunksqueeze migrate", source) == 0, "Upgrade and migrate should be mutually exclusive");
+        check(dispatcher.execute("chunksqueeze upgrade cancel", source) == 1, "Waiting upgrade could not cancel");
+        check(MigrationService.rejection(server) == null, "Cancelled upgrade stayed locked");
         check(dispatcher.execute("chunksqueeze migrate", source) == 1, "Restart after cancellation failed");
         MigrationService.tick(server);
         MigrationService.stopAndAwait(server);

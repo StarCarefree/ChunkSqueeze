@@ -296,11 +296,20 @@ public final class ChunkCodec {
     }
 
     public static CompoundTag decode(CompoundTag stored, RegionStateDictionary region) throws IOException {
-        return decode(stored, region, 0, null);
+        return decode(stored, region, 0, null, false);
+    }
+
+    public static CompoundTag decodeInPlace(CompoundTag stored, RegionStateDictionary region) throws IOException {
+        return decode(stored, region, 0, null, true);
     }
 
     static CompoundTag decode(CompoundTag stored, RegionStateDictionary region, long additionalBytes,
                               BitSet referencedSections) throws IOException {
+        return decode(stored, region, additionalBytes, referencedSections, false);
+    }
+
+    static CompoundTag decode(CompoundTag stored, RegionStateDictionary region, long additionalBytes,
+                              BitSet referencedSections, boolean inPlace) throws IOException {
         if (additionalBytes < 0 || additionalBytes > MAX_BYTES) throw new IOException("Invalid additional NBT size");
         if (!stored.contains(KEY)) return stored;
         if (!stored.contains("Status", Tag.TAG_STRING) || stored.getString("Status").isEmpty()) {
@@ -388,9 +397,15 @@ public final class ChunkCodec {
             records.add(new RestoredSection(index, ids, data));
         }
         if (in.available() != 0) throw new IOException("Trailing ChunkSqueeze payload data");
-        CompoundTag restored = new CompoundTag();
-        for (String key : stored.getAllKeys()) {
-            if (!KEY.equals(key)) restored.put(key, stored.get(key).copy());
+        CompoundTag restored;
+        if (inPlace) {
+            stored.remove(KEY);
+            restored = stored;
+        } else {
+            restored = new CompoundTag();
+            for (String key : stored.getAllKeys()) {
+                if (!KEY.equals(key)) restored.put(key, stored.get(key).copy());
+            }
         }
         ListTag sections = restored.getList("sections", Tag.TAG_COMPOUND);
         for (RestoredSection record : records) {

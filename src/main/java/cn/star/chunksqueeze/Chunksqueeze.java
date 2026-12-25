@@ -1,5 +1,6 @@
 package cn.star.chunksqueeze;
 
+import cn.star.chunksqueeze.codec.ZstdCodec;
 import cn.star.chunksqueeze.storage.StorageGuard;
 import cn.star.chunksqueeze.storage.BackgroundReencoder;
 import cn.star.chunksqueeze.migration.MigrationService;
@@ -32,6 +33,15 @@ public final class Chunksqueeze {
         MinecraftForge.EVENT_BUS.addListener(this::registerCommands);
         MinecraftForge.EVENT_BUS.addListener(this::beforeTick);
         MinecraftForge.EVENT_BUS.addListener((ServerAboutToStartEvent event) -> {
+            try {
+                ZstdCodec.verifyNativeAvailable();
+                LOGGER.info("ChunkSqueeze Zstd native ready");
+            } catch (LinkageError | RuntimeException failure) {
+                LOGGER.error("ChunkSqueeze Zstd native unavailable (os={}, arch={}, tmpdir={})",
+                        System.getProperty("os.name"), System.getProperty("os.arch"),
+                        System.getProperty("java.io.tmpdir"), failure);
+                throw StorageGuard.fail("zstd-jni native library unavailable", failure);
+            }
             BackgroundReencoder.start(Config.backgroundThreads);
             LOGGER.info("ChunkSqueeze {}", BackgroundReencoder.status());
         });
@@ -66,8 +76,17 @@ public final class Chunksqueeze {
                     return 1;
                 }))
                 .then(Commands.literal("migrate").requires(source -> source.hasPermission(4))
-                        .executes(context -> MigrationService.start(context.getSource(), false))
-                        .then(Commands.literal("force").executes(context -> MigrationService.start(context.getSource(), true)))
+                        .executes(context -> MigrationService.start(context.getSource(), false, MigrationService.Mode.MIGRATE))
+                        .then(Commands.literal("force").executes(context -> MigrationService.start(context.getSource(), true, MigrationService.Mode.MIGRATE)))
+                        .then(Commands.literal("cancel").executes(context -> MigrationService.cancel(context.getSource())))
+                        .then(Commands.literal("status").executes(context -> {
+                            CommandLanguage language = CommandLanguage.current();
+                            context.getSource().sendSuccess(() -> Component.literal(MigrationService.status(context.getSource().getServer(), language)), false);
+                            return 1;
+                        })))
+                .then(Commands.literal("upgrade").requires(source -> source.hasPermission(4))
+                        .executes(context -> MigrationService.start(context.getSource(), false, MigrationService.Mode.UPGRADE))
+                        .then(Commands.literal("force").executes(context -> MigrationService.start(context.getSource(), true, MigrationService.Mode.UPGRADE)))
                         .then(Commands.literal("cancel").executes(context -> MigrationService.cancel(context.getSource())))
                         .then(Commands.literal("status").executes(context -> {
                             CommandLanguage language = CommandLanguage.current();

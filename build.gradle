@@ -12,6 +12,7 @@ plugins {
     id 'net.minecraftforge.gradle' version '6.0.54'
 }
 apply plugin: 'org.spongepowered.mixin'
+jarJar.enable()
 
 version = mod_version
 group = mod_group_id
@@ -39,6 +40,11 @@ minecraft {
 repositories { mavenCentral() }
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    minecraftLibrary 'com.github.luben:zstd-jni:1.5.7-2'
+    jarJar('com.github.luben:zstd-jni:1.5.7-2') {
+        jarJar.ranged(it, '[1.5.7-2,1.6)')
+        jarJar.pin(it, '1.5.7-2')
+    }
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
     testImplementation platform('org.junit:junit-bom:5.11.4')
     testImplementation 'org.junit.jupiter:junit-jupiter'
@@ -72,11 +78,20 @@ tasks.named('processResources', ProcessResources) {
 }
 
 tasks.named('jar', Jar) {
+    archiveClassifier = 'slim'
     from('LICENSE')
     exclude 'cn/star/chunksqueeze/gametest/**'
     exclude 'data/chunksqueeze/structures/empty.nbt'
     manifest { attributes 'MixinConfigs': 'chunksqueeze.mixins.json' }
     finalizedBy 'reobfJar'
+}
+
+tasks.named('jarJar') {
+    archiveClassifier = ''
+    from('LICENSE')
+    exclude 'cn/star/chunksqueeze/gametest/**'
+    exclude 'data/chunksqueeze/structures/empty.nbt'
+    finalizedBy 'reobfJarJar'
 }
 
 tasks.register('verifyBackgroundSamples', JavaExec) {
@@ -98,14 +113,14 @@ tasks.register('verifyCompactExport', JavaExec) {
 }
 
 tasks.register('releaseBundle', Zip) {
-    dependsOn tasks.named('reobfJar')
+    dependsOn tasks.named('reobfJarJar')
     archiveFileName = "ChunkSqueeze-Forge-${minecraft_version}-${mod_version}.zip"
     destinationDirectory = layout.buildDirectory.dir('distributions')
-    from(tasks.named('jar'))
+    from(tasks.named('jarJar'))
     from('README.md', 'README_CN.md', 'LICENSE')
     from('doc') { into 'doc' }
     from(['tools/restore_world.py', 'tools/compact_world.py', 'tools/compact_region.py']) { into 'tools' }
     preserveFileTimestamps = false
     reproducibleFileOrder = true
 }
-tasks.named('assemble') { dependsOn 'releaseBundle' }
+tasks.named('assemble') { dependsOn 'reobfJarJar', 'releaseBundle' }

@@ -1,12 +1,12 @@
 package cn.star.chunksqueeze.migration;
 
-import cn.star.chunksqueeze.compat.NbtAccounter;
-
 import cn.star.chunksqueeze.codec.ChunkCodec;
 import cn.star.chunksqueeze.codec.RegionStateDictionary;
+import cn.star.chunksqueeze.codec.ZstdDictionary;
 import cn.star.chunksqueeze.storage.CompactRegion;
 import com.google.gson.GsonBuilder;
 import net.minecraft.nbt.CompoundTag;
+import cn.star.chunksqueeze.compat.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 
 import java.io.ByteArrayInputStream;
@@ -132,21 +132,30 @@ public final class MigrationSampleVerifier {
 
     private static void verifySlots(CompactRegion region, McaSnapshot.Chunk[] slots, int[] timestamps,
                                     Path relative, int pass) throws IOException {
+        int dictCodec = region.dictionaryCodec();
         byte[] bytes = region.dictionary();
-        RegionStateDictionary dictionary = bytes == null ? null : RegionStateDictionary.fromCompressed(bytes);
-        for (int slot = 0; slot < 1024; slot++) {
-            String context = relative + " slot " + slot + " pass " + (pass + 1);
-            if (region.timestamp(slot) != timestamps[slot]) throw new IOException("Timestamp differs: " + context);
-            CompactRegion.Record actual = region.read(slot);
-            McaSnapshot.Chunk expected = slots[slot];
-            if (expected == null) {
-                if (actual != null) throw new IOException("Expected empty slot: " + context);
-            } else {
-                if (actual == null) throw new IOException("Missing chunk: " + context);
-                if (actual.codec() != 2 && actual.codec() != 4 && actual.codec() != 5) throw new IOException("Expected encoded zlib record: " + context);
-                CompoundTag original = readNbt(expected.payload(), expected.codec());
-                CompoundTag decoded = MigrationTransaction.readNbt(actual.payload(), actual.codec(), dictionary);
-                if (!original.equals(decoded)) throw new IOException("Full NBT differs: " + context);
+        RegionStateDictionary stateDict = dictCodec == CompactRegion.DICT_CODEC_STATES && bytes != null
+                ? RegionStateDictionary.fromCompressed(bytes) : null;
+        try (ZstdDictionary zstdDict = dictCodec == CompactRegion.DICT_CODEC_ZSTD && bytes != null
+                ? ZstdDictionary.fromCompressed(bytes) : null) {
+            for (int slot = 0; slot < 1024; slot++) {
+                String context = relative + " slot " + slot + " pass " + (pass + 1);
+                if (region.timestamp(slot) != timestamps[slot]) throw new IOException("Timestamp differs: " + context);
+                CompactRegion.Record actual = region.read(slot);
+                McaSnapshot.Chunk expected = slots[slot];
+                if (expected == null) {
+                    if (actual != null) throw new IOException("Expected empty slot: " + context);
+                } else {
+                    if (actual == null) throw new IOException("Missing chunk: " + context);
+                    if (actual.codec() != 2 && actual.codec() != 4 && actual.codec() != 5
+                            && actual.codec() != CompactRegion.CODEC_ZSTD
+                            && actual.codec() != CompactRegion.CODEC_ZSTD_DICT) {
+                        throw new IOException("Unexpected encoded record codec: " + actual.codec() + " at " + context);
+                    }
+                    CompoundTag original = readNbt(expected.payload(), expected.codec());
+                    CompoundTag decoded = MigrationTransaction.readNbt(actual.payload(), actual.codec(), stateDict, zstdDict);
+                    if (!original.equals(decoded)) throw new IOException("Full NBT differs: " + context);
+                }
             }
         }
     }

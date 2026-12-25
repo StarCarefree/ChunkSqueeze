@@ -46,12 +46,14 @@ class SynchronousRegionTest {
             byte[] first = bytes(513, 11), next = bytes(137, 12);
             try (CompactRegion region = CompactRegion.open(file, 0, 0, true, synchronous)) {
                 region.write(0, first, 2, 1);
+                region.flush();
                 assertEquals(CompactRegion.DATA_START + first.length, Files.size(file));
             }
             try (CompactRegion region = CompactRegion.open(file, 0, 0, false, synchronous)) {
                 assertArrayEquals(first, region.read(0).payload());
                 region.write(1, next, 2, 2);
-                assertEquals(CompactRegion.DATA_START + 1024 + next.length, Files.size(file));
+                region.flush();
+                assertEquals(CompactRegion.DATA_START + 576 + next.length, Files.size(file));
                 region.write(1, null, 0, 3);
                 region.flush();
             }

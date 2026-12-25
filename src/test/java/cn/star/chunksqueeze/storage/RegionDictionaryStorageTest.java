@@ -77,7 +77,7 @@ class RegionDictionaryStorageTest {
             assertEquals(4, region.read(2).codec());
             assertEquals(4, region.read(3).codec());
         }
-        assertEquals(2, ByteBuffer.wrap(read(file, 0, 512)).getInt(8));
+        assertEquals(CompactRegion.LATEST_VERSION, ByteBuffer.wrap(read(file, 0, 512)).getInt(8));
         assertEquals(1, ByteBuffer.wrap(read(CompactRegion.ownerPath(file), 0, 512)).getInt(8));
         byte[] marker = read(file, 512, 512);
         assertArrayEquals(marker, read(file, 1024, 512));
@@ -91,7 +91,7 @@ class RegionDictionaryStorageTest {
         Path file = path("legacy");
         byte[] before = bytes(800, 1), neighbor = bytes(900, 2), dictionary = dictionary(600, 3);
         UUID identity;
-        try (var region = CompactRegion.open(file, 0, 0, true)) {
+        try (var region = CompactRegion.open(file, 0, 0, true, true, 2)) {
             region.write(0, before, 2, 1);
             identity = region.identity();
         }
@@ -125,7 +125,7 @@ class RegionDictionaryStorageTest {
         for (var stop : CompactRegion.Stage.values()) {
             Path file = path("upgrade-" + stop);
             byte[] before = bytes(900, 1), after = bytes(1200, 2), dictionary = dictionary(700, 3);
-            try (var region = CompactRegion.open(file, 0, 0, true)) { region.write(0, before, 2, 1); }
+            try (var region = CompactRegion.open(file, 0, 0, true, true, 2)) { region.write(0, before, 2, 1); }
             makeV1(file);
             byte[] owner = Files.readAllBytes(CompactRegion.ownerPath(file));
             try (var region = CompactRegion.open(file, 0, 0, false)) {
@@ -216,7 +216,7 @@ class RegionDictionaryStorageTest {
             assertEquals(end, Files.size(file));
             assertArrayEquals(dictionary, region.dictionary());
             region.compact();
-            assertEquals(CompactRegion.DATA_START + ((dictionary.length + 511L) / 512) * 512, Files.size(file));
+            assertEquals(CompactRegion.DATA_START + ((dictionary.length + 63L) / 64) * 64, Files.size(file));
             assertArrayEquals(dictionary, region.dictionary());
             assertEquals(id, region.identity());
             region.write(2, bytes(513, 3), 4, 4);

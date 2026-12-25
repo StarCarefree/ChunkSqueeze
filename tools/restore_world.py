@@ -1,4 +1,4 @@
-"""Offline ChunkSqueeze v1/v2 restoration, using only the Python standard library."""
+"""Offline ChunkSqueeze v1/v2/v3 restoration; Zstd is loaded lazily for v3 records."""
 
 import argparse
 import importlib.util
@@ -17,8 +17,14 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_DICTIONARY_RAW = 4 * 1024 * 1024
 MAX_SECTION_DICTIONARY_RAW = 8 * 1024 * 1024
 MAX_DICTIONARY_PACKED = 16 * 1024 * 1024
+MAX_ZSTD_DICTIONARY_RAW = 256 * 1024
+MAX_ZSTD_DICTIONARY_PACKED = 512 * 1024
+MAX_HEIGHTMAP_PAYLOAD = 256 * 1024
 KEY = b"chunksqueeze:storage"
 SECTION_KEY = b"chunksqueeze:sections"
+HEIGHTMAP_KEY = b"chunksqueeze:heightmaps"
+ZSTD_DICT_MAGIC = b"\x37\xa4\x30\xec"
+ZSTD_MISSING_MSG = "CQS v3 Zstd records require Python 3.14+ (compression.zstd) or 'pip install zstandard'"
 MARKER = "CHUNKSQUEEZE_FORMAT.txt"
 SECTOR = 4096
 
@@ -293,10 +299,100 @@ class Dictionary(tuple):
         return result
 
 
-def read_dictionary(compressed):
-    """Return a (UUID bytes, state tags) tuple with a sections attribute."""
+def load_zstd():
+    try:
+        from compression import zstd as std_zstd
+        return "stdlib", std_zstd
+    except ImportError:
+        pass
+    try:
+        import zstandard
+        return "zstandard", zstandard
+    except ImportError:
+        raise FormatError(ZSTD_MISSING_MSG) from None
+
+
+def decompress_zstd(data, dictionary=None, maximum=MAX_BYTES):
+    backend, zstd = load_zstd()
+    try:
+        if backend == "stdlib":
+            info = zstd.get_frame_info(data)
+            expected_id = 0
+            zstd_dict = None
+            if dictionary is not None:
+                zstd_dict = zstd.ZstdDict(dictionary)
+                expected_id = zstd_dict.dict_id
+                require(expected_id != 0 and info.dictionary_id == expected_id,
+                        "Zstd dictionary ID mismatch")
+            else:
+                require(info.dictionary_id == 0, "Unexpected Zstd dictionary ID")
+            content_size = info.decompressed_size
+            require(content_size is not None and 0 <= content_size <= maximum,
+                    "Zstd frame must declare a bounded content size")
+            decoder = zstd.ZstdDecompressor(zstd_dict=zstd_dict)
+            result = decoder.decompress(data, max_length=maximum + 1)
+            require(len(result) <= maximum and len(result) == content_size,
+                    "Decompressed Zstd data exceeds safety limit or size mismatch")
+            require(decoder.eof and not decoder.unused_data and not decoder.needs_input,
+                    "Truncated or trailing Zstd frame data")
+            return result
+        params = zstd.get_frame_parameters(data)
+        dict_data = None
+        if dictionary is not None:
+            dict_data = zstd.ZstdCompressionDict(dictionary)
+            expected_id = dict_data.dict_id()
+            require(expected_id != 0 and params.dict_id == expected_id,
+                    "Zstd dictionary ID mismatch")
+        else:
+            require(params.dict_id == 0, "Unexpected Zstd dictionary ID")
+        content_size = params.content_size
+        require(content_size != zstd.CONTENTSIZE_UNKNOWN and content_size != zstd.CONTENTSIZE_ERROR,
+                "Zstd frame must declare a known content size")
+        require(0 <= content_size <= maximum, "Decompressed Zstd data exceeds safety limit")
+        decoder = zstd.ZstdDecompressor(dict_data=dict_data)
+        # zstandard.decompress 会静默忽略尾随字节和拼接帧，改用 decompressobj 精确校验单帧边界。
+        obj = decoder.decompressobj(write_size=max(1, content_size))
+        result = obj.decompress(data)
+        require(len(result) <= maximum and len(result) == content_size,
+                "Decompressed Zstd data exceeds safety limit or size mismatch")
+        require(obj.eof and not obj.unused_data and not obj.unconsumed_tail,
+                "Truncated or trailing Zstd frame data")
+        return result
+    except FormatError:
+        raise
+    except Exception as exc:
+        error_type = getattr(zstd, "ZstdError", None)
+        if error_type is not None and isinstance(exc, error_type):
+            raise FormatError("Invalid Zstd frame: " + str(exc)) from exc
+        raise
+
+
+def read_dictionary(compressed, dict_codec=2):
+    """Return a state Dictionary for codec 2 or raw Zstd dictionary bytes for codec 6."""
     if compressed is None:
         return None
+    if dict_codec == 6:
+        require(0 < len(compressed) <= MAX_ZSTD_DICTIONARY_PACKED,
+                "Invalid Zstd dictionary size (max 512 KiB)")
+        raw = decompress_zstd(compressed, None, MAX_ZSTD_DICTIONARY_RAW)
+        require(1024 <= len(raw) <= MAX_ZSTD_DICTIONARY_RAW,
+                "Invalid raw Zstd dictionary size (1 KiB..256 KiB)")
+        require(raw[:4] == ZSTD_DICT_MAGIC, "Invalid Zstd dictionary magic")
+        require(struct.unpack_from("<I", raw, 4)[0] != 0, "Invalid Zstd dictionary ID")
+        backend, zstd = load_zstd()
+        try:
+            if backend == "stdlib":
+                parsed_dict = zstd.ZstdDict(raw)
+                require(parsed_dict.dict_id != 0, "Invalid Zstd dictionary ID")
+            else:
+                parsed_dict = zstd.ZstdCompressionDict(raw)
+                require(parsed_dict.dict_id() != 0, "Invalid Zstd dictionary ID")
+        except FormatError:
+            raise
+        except Exception as exc:
+            raise FormatError("Invalid Zstd dictionary body: " + str(exc)) from exc
+        return raw
+    require(dict_codec == 2, "Unsupported region dictionary codec: " + str(dict_codec))
     require(0 < len(compressed) <= MAX_DICTIONARY_PACKED, "Invalid region dictionary size (max 16 MiB)")
     raw = decompress(compressed, 2, MAX_SECTION_DICTIONARY_RAW)
     reader = Reader(raw)
@@ -317,13 +413,17 @@ def read_dictionary(compressed):
     return Dictionary(identifier, states, sections)
 
 
-def restore_nbt(data, dictionary=None, require_shared=False, require_sections=False):
+def restore_nbt(data, dictionary=None, require_shared=False, require_sections=False,
+                forbid_v2_markers=False):
     require(len(data) <= MAX_BYTES, "NBT exceeds 64 MiB safety limit")
     reader = Reader(data)
     name, root = read_root(reader)
     reader.end()
     has_states = KEY in root.value
     has_sections = SECTION_KEY in root.value
+    has_heightmaps = HEIGHTMAP_KEY in root.value
+    require(not forbid_v2_markers or (not has_states and not has_sections),
+            "Zstd codec 6/7 forbids state/section markers")
     require(not require_shared or has_states, "Shared codec 4 is missing its version 2 marker")
     require(not require_shared or not has_sections, "Shared codec 4 forbids section markers")
     require(not require_sections or has_sections, "Section codec 5 is missing its section marker")
@@ -331,7 +431,9 @@ def restore_nbt(data, dictionary=None, require_shared=False, require_sections=Fa
         restore_states(root, dictionary, require_shared)
     if has_sections:
         restore_sections(root, dictionary)
-    if not has_states and not has_sections:
+    if has_heightmaps:
+        restore_heightmaps(root)
+    if not has_states and not has_sections and not has_heightmaps:
         return data, False
     return serialize(name, root), True
 
@@ -413,6 +515,53 @@ def restore_sections(root, dictionary):
         sections[index] = pool[pool_id]
     reader.end()
     del root.value[SECTION_KEY]
+
+
+def restore_heightmaps(root):
+    marker = member(root, HEIGHTMAP_KEY, 10)
+    require(len(marker.value) == 3, "Invalid ChunkSqueeze heightmaps marker fields")
+    require(struct.unpack(">i", member(marker, b"version", 3).value)[0] == 1,
+            "Unsupported ChunkSqueeze heightmaps format version")
+    expected_crc = struct.unpack(">q", member(marker, b"crc32", 4).value)[0]
+    payload = member(marker, b"payload", 7).value[4:]
+    require(len(payload) <= MAX_HEIGHTMAP_PAYLOAD, "ChunkSqueeze heightmaps payload exceeds limit")
+    require(zlib.crc32(payload) == expected_crc, "ChunkSqueeze heightmaps checksum mismatch")
+    reader = Reader(payload)
+    require(reader.number(">I") == 0x43534831, "Invalid ChunkSqueeze heightmaps payload magic")
+    count = reader.bounded(256, "heightmap count")
+    require(count != 0, "Empty heightmap records")
+    if b"Heightmaps" in root.value:
+        heightmaps = member(root, b"Heightmaps", 10)
+    else:
+        heightmaps = Tag(10, Compound())
+        root.value[b"Heightmaps"] = heightmaps
+    seen = set()
+    base = None
+    for _ in range(count):
+        name = reader.string()
+        name_str = decode_mutf8(name)
+        require(len(name_str) > 0, "Empty heightmap name")
+        require(name_str not in seen, "Duplicate heightmap name")
+        require(name not in heightmaps.value, "Conflicting heightmap entry")
+        seen.add(name_str)
+        values = [0] * 256
+        for i in range(256):
+            u = reader.bounded(1022, "heightmap delta")
+            delta = (u >> 1) ^ -(u & 1)
+            if base is None:
+                height = delta if i == 0 else values[i - 1] + delta
+            else:
+                height = base[i] + delta
+            require(0 <= height <= 511, "Heightmap value out of range")
+            values[i] = height
+        if base is None:
+            base = values
+        longs = [0] * 37
+        for i, height in enumerate(values):
+            longs[i // 7] |= height << ((i % 7) * 9)
+        heightmaps.value[name] = Tag(12, struct.pack(">i" + "Q" * 37, 37, *longs))
+    reader.end()
+    del root.value[HEIGHTMAP_KEY]
 
 
 def reject_link(path):
@@ -513,6 +662,10 @@ def read_region(path, raw=False):
 
 
 def restore_compact_chunk(packed, codec, dictionary):
+    if codec == 6:
+        return restore_nbt(decompress_zstd(packed, None, MAX_BYTES), None, forbid_v2_markers=True)
+    if codec == 7:
+        return restore_nbt(decompress_zstd(packed, dictionary, MAX_BYTES), None, forbid_v2_markers=True)
     return restore_nbt(decompress(packed, 2 if codec in (4, 5) else codec),
                        dictionary if codec in (4, 5) else None,
                        require_shared=codec == 4, require_sections=codec == 5)
@@ -520,8 +673,9 @@ def restore_compact_chunk(packed, codec, dictionary):
 
 def restore_region(source, destination):
     if source.suffix.lower() == ".cqs":
-        timestamps, packed_chunks, compressed_dictionary = load_compact().read_region(source, with_dictionary=True)
-        dictionary = read_dictionary(compressed_dictionary)
+        timestamps, packed_chunks, compressed_dictionary, dict_codec = load_compact().read_region(
+            source, with_dictionary=True, with_dictionary_codec=True)
+        dictionary = read_dictionary(compressed_dictionary, dict_codec)
         chunks = []
         for slot, packed, codec, _ in packed_chunks:
             try:
@@ -600,8 +754,8 @@ def restore_world(source, destination, compact=False):
     active_files = [p for p in files if p not in backup_files]
     for relative in active_files:
         require(not relative.name.lower().endswith(".cqs.migrating"),
-                "Pending migration transaction: " + str(relative)
-                + ". Recover transactions with ChunkSqueeze 0.3+ before exporting this world.")
+                "Pending migration/upgrade transaction: " + str(relative)
+                + ". Recover transactions with ChunkSqueeze 0.3+ (upgrade journal v2 requires 0.7.0+) before exporting this world.")
     cqs_files = [p for p in active_files if p.suffix.lower() == ".cqs"]
     owners = [p for p in active_files if p.name.lower().endswith(".cqs.owner")]
     storage = [p for p in active_files if p.suffix.lower() == ".mca"] + cqs_files + owners
@@ -636,8 +790,9 @@ def restore_world(source, destination, compact=False):
                 shutil.copy2(source / relative, temporary / relative)
         for relative in cqs_files:
             if compact:
-                _, chunks, compressed_dictionary = backend.read_region(source / relative, with_dictionary=True)
-                dictionary = read_dictionary(compressed_dictionary)
+                _, chunks, compressed_dictionary, dict_codec = backend.read_region(
+                    source / relative, with_dictionary=True, with_dictionary_codec=True)
+                dictionary = read_dictionary(compressed_dictionary, dict_codec)
                 for slot, packed, codec, _ in chunks:
                     try:
                         restore_compact_chunk(packed, codec, dictionary)
@@ -661,8 +816,8 @@ def restore_world(source, destination, compact=False):
         if compact:
             for directory in {p.parent for p in converted | set(cqs_files)}:
                 (temporary / directory / MARKER).write_text(
-                    "This directory contains ChunkSqueeze compact region format 1/2 (.cqs).\n"
-                    "Requires ChunkSqueeze 0.2+ for format 1; format 2 requires 0.4.0+; exact sections require 0.5.0+.\n"
+                    "This directory contains ChunkSqueeze compact region format 1/2/3 (.cqs).\n"
+                    "Requires ChunkSqueeze 0.2+ for format 1; format 2 requires 0.4.0+ (exact sections 0.5.0+); format 3 Zstd requires 0.7.0+.\n"
                     "Before uninstalling, stop the server and run restore_world.py SOURCE DEST\n"
                     "to create a standard MCA world, then use the restored copy.\n",
                     encoding="utf-8")

@@ -15,7 +15,7 @@ public final class CompactExportVerifier {
         try (var paths = Files.list(input)) {
             files = paths.filter(p -> p.getFileName().toString().endsWith(".cqs")).sorted().toList();
         }
-        long chunks = 0, sectionRecords = 0;
+        long chunks = 0, sectionRecords = 0, zstdRecords = 0;
         for (Path file : files) {
             String[] name = file.getFileName().toString().split("\\.");
             int x = Integer.parseInt(name[1]), z = Integer.parseInt(name[2]);
@@ -24,28 +24,40 @@ public final class CompactExportVerifier {
             for (var chunk : snapshot.chunks()) restored.put(chunk.slot(), chunk);
             int[] timestamps = snapshot.timestamps();
             try (CompactRegion region = CompactRegion.open(file, x, z, false)) {
+                int dictCodec = region.dictionaryCodec();
                 byte[] bytes = region.dictionary();
-                RegionStateDictionary dictionary = bytes == null ? null : RegionStateDictionary.fromCompressed(bytes);
-                for (int slot = 0; slot < 1024; slot++) {
-                    if (timestamps[slot] != region.timestamp(slot)) throw new IOException("Timestamp differs at " + file + ":" + slot);
-                    var record = region.read(slot);
-                    var actual = restored.get(slot);
-                    if (record == null) {
-                        if (actual != null) throw new IOException("Unexpected restored chunk");
-                        continue;
+                RegionStateDictionary stateDict = dictCodec == CompactRegion.DICT_CODEC_STATES && bytes != null
+                        ? RegionStateDictionary.fromCompressed(bytes) : null;
+                try (ZstdDictionary zstdDict = dictCodec == CompactRegion.DICT_CODEC_ZSTD && bytes != null
+                        ? ZstdDictionary.fromCompressed(bytes) : null) {
+                    for (int slot = 0; slot < 1024; slot++) {
+                        if (timestamps[slot] != region.timestamp(slot)) throw new IOException("Timestamp differs at " + file + ":" + slot);
+                        var record = region.read(slot);
+                        var actual = restored.get(slot);
+                        if (record == null) {
+                            if (actual != null) throw new IOException("Unexpected restored chunk");
+                            continue;
+                        }
+                        if (actual == null) throw new IOException("Missing restored chunk");
+                        CompoundTag expected = MigrationTransaction.readNbt(record.payload(), record.codec(), stateDict, zstdDict);
+                        CompoundTag tag = MigrationTransaction.readNbt(actual.payload(), actual.codec(), null, null);
+                        if (tag.contains(ChunkCodec.KEY) || tag.contains(SectionCodec.KEY)
+                                || tag.contains(HeightmapCodec.KEY) || !expected.equals(tag)) {
+                            throw new IOException("Full restored NBT differs at " + file + ":" + slot);
+                        }
+                        chunks++;
+                        if (record.codec() == 5) sectionRecords++;
+                        if (record.codec() == CompactRegion.CODEC_ZSTD || record.codec() == CompactRegion.CODEC_ZSTD_DICT) {
+                            zstdRecords++;
+                        }
                     }
-                    if (actual == null) throw new IOException("Missing restored chunk");
-                    CompoundTag expected = MigrationTransaction.readNbt(record.payload(), record.codec(), dictionary);
-                    CompoundTag tag = MigrationTransaction.readNbt(actual.payload(), actual.codec(), null);
-                    if (tag.contains(ChunkCodec.KEY) || tag.contains(SectionCodec.KEY) || !expected.equals(tag)) {
-                        throw new IOException("Full restored NBT differs at " + file + ":" + slot);
-                    }
-                    chunks++;
-                    if (record.codec() == 5) sectionRecords++;
                 }
             }
         }
-        if (chunks == 0 || sectionRecords == 0) throw new IOException("No exact-section records were exercised");
-        System.out.println("Independent export verified: " + chunks + " chunks, " + sectionRecords + " exact-section records; full NBT and timestamps match.");
+        if (chunks == 0 || (sectionRecords == 0 && zstdRecords == 0)) {
+            throw new IOException("No compact records were exercised");
+        }
+        System.out.println("Independent export verified: " + chunks + " chunks, " + sectionRecords
+                + " exact-section records, " + zstdRecords + " zstd records; full NBT and timestamps match.");
     }
 }

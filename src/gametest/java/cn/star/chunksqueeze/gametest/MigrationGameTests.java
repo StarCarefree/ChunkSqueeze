@@ -3,6 +3,7 @@ package cn.star.chunksqueeze.gametest;
 import cn.star.chunksqueeze.Config;
 import cn.star.chunksqueeze.codec.ChunkCodec;
 import cn.star.chunksqueeze.migration.*;
+import cn.star.chunksqueeze.storage.CompactRegion;
 import com.mojang.authlib.GameProfile;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.minecraft.gametest.framework.GameTest;
@@ -85,6 +86,52 @@ public final class MigrationGameTests {
         }
     }
 
+    @GameTest(template = "chunksqueeze:empty", batch = "migration-upgrade", timeoutTicks = 400)
+    public static void cachedStorageUpgradesV1ToV3WithoutLosingQueuedWrites(GameTestHelper helper) throws Exception {
+        Path folder = Files.createTempDirectory("chunksqueeze-live-upgrade-");
+        CompoundTag first = tag(1);
+        createLegacyV1Cqs(folder, first);
+        boolean compact = Config.compactRegions;
+        Config.compactRegions = false;
+        try {
+            try (TestWorker worker = new TestWorker(folder)) {
+                check(first.equals(worker.loadAsync(POS).join().orElseThrow()), "Initial v1 CQS read differs");
+                CqsSnapshot snapshot = captureCqs(folder);
+                var prepared = MigrationTransaction.prepareUpgrade(snapshot, new ChunkCodec.Options(128, true), () -> false);
+                var committed = MigrationGate.exclusive(() -> {
+                    MigrationGate.evict(folder, 0, 0);
+                    return MigrationTransaction.publishUpgrade(prepared, () -> false);
+                });
+                check(committed == MigrationTransaction.PublishResult.COMMITTED, "Upgrade did not commit");
+                check(first.equals(worker.loadAsync(POS).join().orElseThrow()), "Cached worker did not switch to v3 CQS");
+                AtomicReference<CompletableFuture<Void>> write = new AtomicReference<>();
+                CompoundTag second = tag(2);
+                MigrationGate.exclusive(() -> {
+                    write.set(worker.store(POS, second));
+                    try {
+                        write.get().get(100, TimeUnit.MILLISECONDS);
+                        throw new AssertionError("Storage write bypassed upgrade publication gate");
+                    } catch (TimeoutException expected) {
+                        // 发布门释放后，排队的保存才可进入升级后的新后端。
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt(); throw new IOException(interrupted);
+                    } catch (ExecutionException failure) { throw new IOException(failure); }
+                    return null;
+                });
+                write.get().get(5, TimeUnit.SECONDS);
+                check(second.equals(worker.loadAsync(POS).join().orElseThrow()), "Queued save did not reach upgraded v3 CQS");
+                check(!Files.exists(MigrationTransaction.pendingPath(folder, 0, 0)), "Committed upgrade journal remained");
+                MigrationTransaction.discardUpgrade(prepared);
+            }
+            try (CompactRegion upgraded = CompactRegion.open(folder.resolve("r.0.0.cqs"), 0, 0, false)) {
+                check(upgraded.version() == 3 && upgraded.payloadUnit() == 64, "Upgraded region is not v3/64B");
+            }
+            helper.succeed();
+        } finally {
+            Config.compactRegions = compact;
+        }
+    }
+
     @GameTest(template = "chunksqueeze:empty", batch = "migration-command", timeoutTicks = 120000)
     public static void commandBlocksAdmissionAndReturnsToNormal(GameTestHelper helper) throws Exception {
         var server = helper.getLevel().getServer();
@@ -94,9 +141,18 @@ public final class MigrationGameTests {
             dispatcher.execute("chunksqueeze migrate", source.withPermission(2));
             throw new AssertionError("Level-2 operator could start maintenance");
         } catch (CommandSyntaxException expected) { /* 迁移需要权限等级 4。 */ }
+        try {
+            dispatcher.execute("chunksqueeze upgrade", source.withPermission(2));
+            throw new AssertionError("Level-2 operator could start upgrade");
+        } catch (CommandSyntaxException expected) { /* 升级需要权限等级 4。 */ }
         var address = new InetSocketAddress("127.0.0.1", 12345);
         var profile = new GameProfile(UUID.randomUUID(), "migration_probe");
         var baselineAdmission = server.getPlayerList().canPlayerLogin(address, profile);
+        check(dispatcher.execute("chunksqueeze upgrade", source) == 1, "Upgrade command did not start");
+        check(MigrationService.rejection(server).equals(server.getPlayerList().canPlayerLogin(address, profile)), "Upgrade maintenance allowed login");
+        check(dispatcher.execute("chunksqueeze migrate", source) == 0, "Migrate started concurrently with upgrade");
+        check(dispatcher.execute("chunksqueeze upgrade cancel", source) == 1, "Waiting upgrade could not cancel");
+        check(MigrationService.rejection(server) == null, "Cancelled upgrade stayed locked");
         check(dispatcher.execute("chunksqueeze migrate", source) == 1, "Command did not start");
         check(MigrationService.rejection(server).equals(server.getPlayerList().canPlayerLogin(address, profile)), "Maintenance allowed login");
         // 未安装最后一道入口拦截时，null 玩家会进入原版方法并立即失败。
@@ -128,6 +184,35 @@ public final class MigrationGameTests {
             MigrationGate.evict(folder, 0, 0);
             return McaSnapshot.capture(folder, 0, 0);
         });
+    }
+    private static CqsSnapshot captureCqs(Path folder) throws IOException {
+        return MigrationGate.exclusive(() -> {
+            MigrationGate.evict(folder, 0, 0);
+            return CqsSnapshot.capture(folder, 0, 0);
+        });
+    }
+    private static void createLegacyV1Cqs(Path folder, CompoundTag tag) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var output = new DataOutputStream(new DeflaterOutputStream(bytes))) { NbtIo.write(tag, output); }
+        byte[] packed = bytes.toByteArray();
+        Path compact = folder.resolve("r.0.0.cqs");
+        try (CompactRegion region = CompactRegion.open(compact, 0, 0, true)) {
+            region.write(0, packed, 2, 42);
+        }
+        try (var file = new RandomAccessFile(compact.toFile(), "rw")) {
+            byte[] header = new byte[512];
+            file.seek(0);
+            file.readFully(header);
+            var buf = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.BIG_ENDIAN);
+            buf.putInt(8, 1);
+            buf.putInt(20, 512);
+            var crc = new java.util.zip.CRC32();
+            crc.update(header, 0, 40);
+            crc.update(header, 44, 512 - 44);
+            buf.putInt(40, (int) crc.getValue());
+            file.seek(0);
+            file.write(header);
+        }
     }
     private static CompoundTag tag(int value) {
         CompoundTag tag = new CompoundTag();

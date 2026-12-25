@@ -108,10 +108,12 @@ public final class StorageGameTests {
             check(Files.exists(compact) && Files.exists(CompactRegion.ownerPath(compact)), "Missing compact files");
             check(!Files.exists(folder.resolve("r.0.0.mca")), "Compact writes also created MCA");
             try (CompactRegion region = CompactRegion.open(compact, 0, 0, false)) {
+                check(region.version() == CompactRegion.LATEST_VERSION, "Compact backend did not use latest version");
                 var record = region.read(0);
-                try (var input = new java.io.DataInputStream(new java.util.zip.InflaterInputStream(new java.io.ByteArrayInputStream(record.payload())))) {
-                    check(NbtIo.read(input).contains(ChunkCodec.KEY), "512-byte backend did not use state encoding");
-                }
+                check(record.codec() == CompactRegion.CODEC_ZSTD || record.codec() == CompactRegion.CODEC_ZSTD_DICT,
+                        "Compact backend did not use Zstd codec: " + record.codec());
+                check(original.equals(cn.star.chunksqueeze.migration.MigrationTransaction.readNbt(record.payload(), record.codec(), null, null)),
+                        "Compact record did not round-trip to original NBT");
             }
             Config.compactRegions = false;
             try (TestWorker worker = new TestWorker(folder, INFO)) {

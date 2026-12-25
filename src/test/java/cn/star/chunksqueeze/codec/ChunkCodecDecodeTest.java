@@ -133,6 +133,100 @@ class ChunkCodecDecodeTest {
         assertTrue(error.getMessage().contains("exceeds limit"));
     }
 
+    @Test
+    void decodeInPlaceMatchesDecodeAndLeavesStoredUnchangedOnFailure() throws Exception {
+        CompoundTag original = CodecTest.fixture();
+        CompoundTag storedForImmutable = ChunkCodec.encode(original, new ChunkCodec.Options(0, false)).tag();
+        CompoundTag storedForInPlace = storedForImmutable.copy();
+
+        CompoundTag immutableResult = ChunkCodec.decode(storedForImmutable, null);
+        assertTrue(storedForImmutable.contains(ChunkCodec.KEY));
+        assertEquals(original, immutableResult);
+
+        CompoundTag inPlaceResult = ChunkCodec.decodeInPlace(storedForInPlace, null);
+        assertSame(storedForInPlace, inPlaceResult);
+        assertFalse(inPlaceResult.contains(ChunkCodec.KEY));
+        assertEquals(original, inPlaceResult);
+
+        ListTag sections = inPlaceResult.getList("sections", Tag.TAG_COMPOUND);
+        CompoundTag first = sections.getCompound(0).getCompound("block_states")
+                .getList("palette", Tag.TAG_COMPOUND).getCompound(0);
+        CompoundTag second = sections.getCompound(1).getCompound("block_states")
+                .getList("palette", Tag.TAG_COMPOUND).getCompound(0);
+        assertNotSame(first, second);
+        first.getCompound("Properties").putString("waterlogged", "changed");
+        assertEquals("false", second.getCompound("Properties").getString("waterlogged"));
+
+        CompoundTag bad = storedForImmutable.copy();
+        bad.getCompound(ChunkCodec.KEY).putLong("crc32", bad.getCompound(ChunkCodec.KEY).getLong("crc32") ^ 1L);
+        CompoundTag snapshot = bad.copy();
+        assertThrows(IOException.class, () -> ChunkCodec.decodeInPlace(bad, null));
+        assertEquals(snapshot, bad);
+    }
+
+    @Test
+    void sectionDecodeInPlaceMatchesDecodeAndProtectsDictionary() throws Exception {
+        RegionStateDictionary dictionary = RegionStateDictionary.create();
+        CompoundTag firstChunk = CodecTest.fixture();
+        // 先观测一次，再编码第二个同区段区块以实际命中共享区段池。
+        SectionCodec.encode(firstChunk, new ChunkCodec.Options(0, false), dictionary);
+        CompoundTag original = firstChunk.copy();
+        original.putInt("xPos", firstChunk.getInt("xPos") + 1);
+        CompoundTag encoded = SectionCodec.encode(original, new ChunkCodec.Options(0, false), dictionary).tag();
+        assertTrue(encoded.contains(SectionCodec.KEY) || encoded.contains(ChunkCodec.KEY));
+
+        CompoundTag immutableCopy = encoded.copy();
+        CompoundTag immutableDecoded = SectionCodec.decode(immutableCopy, dictionary);
+        assertEquals(original, immutableDecoded);
+        assertTrue(immutableCopy.contains(SectionCodec.KEY) || immutableCopy.contains(ChunkCodec.KEY));
+
+        CompoundTag inPlaceCopy = encoded.copy();
+        CompoundTag inPlaceDecoded = SectionCodec.decodeInPlace(inPlaceCopy, dictionary);
+        assertSame(inPlaceCopy, inPlaceDecoded);
+        assertEquals(original, inPlaceDecoded);
+        assertFalse(inPlaceDecoded.contains(SectionCodec.KEY));
+        assertFalse(inPlaceDecoded.contains(ChunkCodec.KEY));
+
+        inPlaceDecoded.getList("sections", Tag.TAG_COMPOUND).getCompound(0).putString("mutated", "yes");
+        assertEquals(original, SectionCodec.decode(encoded, dictionary));
+
+        CompoundTag bad = encoded.copy();
+        String markerKey = bad.contains(SectionCodec.KEY) ? SectionCodec.KEY : ChunkCodec.KEY;
+        bad.getCompound(markerKey).putLong("crc32", bad.getCompound(markerKey).getLong("crc32") ^ 1L);
+        CompoundTag snapshot = bad.copy();
+        assertThrows(IOException.class, () -> SectionCodec.decodeInPlace(bad, dictionary));
+        assertEquals(snapshot, bad);
+    }
+
+    @Test
+    void sectionDecodeInPlaceRemovesBothMarkersAndReturnsSameTag() throws Exception {
+        RegionStateDictionary dictionary = RegionStateDictionary.create();
+        CompoundTag first = CodecTest.fixture();
+        SectionCodec.encode(first, new ChunkCodec.Options(0, false), dictionary);
+
+        CompoundTag second = first.copy();
+        second.putInt("xPos", first.getInt("xPos") + 1);
+        ListTag sections = second.getList("sections", Tag.TAG_COMPOUND);
+        CompoundTag uniqueSection = sections.getCompound(0).copy();
+        ListTag uniquePalette = uniqueSection.getCompound("block_states").getList("palette", Tag.TAG_COMPOUND);
+        CompoundTag extraState = new CompoundTag();
+        extraState.putString("Name", "minecraft:granite");
+        uniquePalette.add(extraState);
+        uniqueSection.getCompound("block_states").putLongArray("data", IndexCodec.packVanilla(new int[4096], uniquePalette.size()));
+        sections.set(0, uniqueSection);
+
+        CompoundTag encoded = SectionCodec.encode(second, new ChunkCodec.Options(0, false), dictionary).tag();
+        assertTrue(encoded.contains(SectionCodec.KEY));
+        assertTrue(encoded.contains(ChunkCodec.KEY));
+
+        CompoundTag inPlace = encoded.copy();
+        CompoundTag restored = SectionCodec.decodeInPlace(inPlace, dictionary);
+        assertSame(inPlace, restored);
+        assertFalse(restored.contains(SectionCodec.KEY));
+        assertFalse(restored.contains(ChunkCodec.KEY));
+        assertEquals(second, restored);
+    }
+
     private static CompoundTag copyForbidden() {
         return new CompoundTag() {
             @Override

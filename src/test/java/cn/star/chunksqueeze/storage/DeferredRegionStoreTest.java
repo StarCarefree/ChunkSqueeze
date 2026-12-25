@@ -78,9 +78,15 @@ class DeferredRegionStoreTest {
         return prepared;
     }
 
+    private static void initV2Region(Path path) throws IOException {
+        try (CompactRegion ignored = CompactRegion.open(path.resolve("r.0.0.cqs"), 0, 0, true, true, 2)) {
+        }
+    }
+
     @Test
     void rawCommitSurvivesCancellationAndLaterOpenResumesOptimization() throws Exception {
         CompoundTag original = fixture(0);
+        initV2Region(folder);
         try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             store.writeDeferred(ZERO, original, OPTIONS);
             store.flush();
@@ -103,6 +109,7 @@ class DeferredRegionStoreTest {
     void staleBackgroundResultCannotOverwriteNewerSaveOrDeletion() throws Exception {
         for (boolean deleted : new boolean[]{false, true}) {
             Path path = folder.resolve(Boolean.toString(deleted));
+            initV2Region(path);
             try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(path, worker)) {
                 store.writeDeferred(ZERO, fixture(0), OPTIONS);
                 var prepared = prepare(store);
@@ -120,6 +127,7 @@ class DeferredRegionStoreTest {
 
     @Test
     void unrelatedRawSaveDoesNotInvalidateSnapshotAndTimestampIsPreserved() throws Exception {
+        initV2Region(folder);
         try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             CompoundTag original = fixture(0), other = fixture(1);
             store.writeDeferred(ZERO, original, OPTIONS);
@@ -135,6 +143,7 @@ class DeferredRegionStoreTest {
 
     @Test
     void dictionaryChangeRejectsOldPlanAndAllowsFreshSnapshot() throws Exception {
+        initV2Region(folder);
         try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             CompoundTag original = fixture(0), other = fixture(1);
             store.writeDeferred(ZERO, original, OPTIONS);
@@ -152,6 +161,7 @@ class DeferredRegionStoreTest {
     @Test
     @SuppressWarnings("unchecked")
     void unchangedDictionaryPublicationKeepsTheParsedReadCache() throws Exception {
+        initV2Region(folder);
         try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             store.writeDeferred(ZERO, fixture(0), OPTIONS);
             assertTrue(store.publishReencode(0, prepare(store), OPTIONS, () -> false));
@@ -175,6 +185,7 @@ class DeferredRegionStoreTest {
 
     @Test
     void closedAndReopenedHandleCannotAcceptOldWork() throws Exception {
+        initV2Region(folder);
         try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             CompoundTag original = fixture(0);
             store.writeDeferred(ZERO, original, OPTIONS);
@@ -194,6 +205,7 @@ class DeferredRegionStoreTest {
         CountDownLatch snapshotTaken = new CountDownLatch(1), release = new CountDownLatch(1);
         AtomicBoolean first = new AtomicBoolean(true);
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        initV2Region(folder);
         try (BackgroundReencoder worker = new BackgroundReencoder(1, 128, 0, failure::set,
                 (store, key, region, slots, options, cancelled) -> {
                     if (!first.compareAndSet(true, false)) {
@@ -230,6 +242,7 @@ class DeferredRegionStoreTest {
     @Test
     void workerBatchLearnsRepeatedWholeSectionsAndKeepsIndependentChunks() throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        initV2Region(folder);
         try (BackgroundReencoder worker = new BackgroundReencoder(1, 128, 100, failure::set);
              CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             for (int i = 0; i < 8; i++) store.writeDeferred(new ChunkPos(i, 0), fixture(i), OPTIONS);
@@ -244,6 +257,7 @@ class DeferredRegionStoreTest {
     @Test
     void arrivalOrderPreservesDuplicatePairsAcrossDifferentSlotRows() throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        initV2Region(folder);
         try (BackgroundReencoder worker = new BackgroundReencoder(1, 128, 500, failure::set);
              CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             for (int x = 0; x < 16; x++) {
@@ -268,6 +282,7 @@ class DeferredRegionStoreTest {
     @Test
     void backgroundBudgetLeavesLargeStandardNbtReadable() throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        initV2Region(folder);
         try (BackgroundReencoder worker = new BackgroundReencoder(1, 128, 0, failure::set);
              CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             CompoundTag original = new CompoundTag();
@@ -296,6 +311,7 @@ class DeferredRegionStoreTest {
     @Test
     @SuppressWarnings("unchecked")
     void globalFailureGuardBlocksBackgroundPublication() throws Exception {
+        initV2Region(folder);
         try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(folder, worker)) {
             CompoundTag original = fixture(0);
             store.writeDeferred(ZERO, original, OPTIONS);
@@ -319,6 +335,7 @@ class DeferredRegionStoreTest {
         for (CompactRegion.Stage stage : CompactRegion.Stage.values()) {
             Path path = folder.resolve(stage.name());
             CompoundTag original = fixture(0);
+            initV2Region(path);
             try (BackgroundReencoder worker = manual(); CompactRegionStore store = new CompactRegionStore(path, worker)) {
                 store.writeDeferred(ZERO, original, OPTIONS);
                 var prepared = prepare(store);

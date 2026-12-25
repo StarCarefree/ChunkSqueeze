@@ -50,6 +50,8 @@ dependencies {
     mappings loom.officialMojangMappings()
     modImplementation "net.fabricmc:fabric-loader:${loader_version}"
     modImplementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
+    implementation 'com.github.luben:zstd-jni:1.5.7-2'
+    include 'com.github.luben:zstd-jni:1.5.7-2'
     testImplementation platform('org.junit:junit-bom:5.11.4')
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
@@ -184,7 +186,7 @@ def releaseBundle = tasks.register('releaseBundle', Zip) {
     from(tasks.named('remapJar'))
     from('README.md', 'README_CN.md', 'LICENSE')
     from('doc') { into 'doc' }
-    from('tools') { into 'tools'; exclude '__pycache__/**', '*.pyc' }
+    from(['tools/restore_world.py', 'tools/compact_world.py', 'tools/compact_region.py']) { into 'tools' }
     preserveFileTimestamps = false
     reproducibleFileOrder = true
 }

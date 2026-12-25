@@ -62,8 +62,8 @@ public final class StorageGuard {
 
     public static String status(CommandLanguage language) {
         return language.text(
-                "ChunkSqueeze 0.6.1 | 新建紧凑区域=%s | 紧凑写入=%s | 编码尝试=%s | 已编码=%s | 已解码=%s | 估算节省字节=%s | 状态编码估算节省分配字节=%s | 存储锁定=%s",
-                "ChunkSqueeze 0.6.1 | new compact regions=%s | compact writes=%s | attempts=%s | encoded=%s | decoded=%s | estimated bytes saved=%s | estimated allocation bytes saved by state encoding=%s | locked=%s",
+                "ChunkSqueeze 0.7.0 | 新建紧凑区域=%s | 紧凑写入=%s | 编码尝试=%s | 已编码=%s | 已解码=%s | 估算节省字节=%s | 状态编码估算节省分配字节=%s | 存储锁定=%s",
+                "ChunkSqueeze 0.7.0 | new compact regions=%s | compact writes=%s | attempts=%s | encoded=%s | decoded=%s | estimated bytes saved=%s | estimated allocation bytes saved by state encoding=%s | locked=%s",
                 language.flag(Config.compactRegions), COMPACT_WRITES.sum(), ATTEMPTS.sum(), ENCODED.sum(), DECODED.sum(),
                 BYTES_SAVED.sum(), ALLOCATION_SAVED.sum(), language.flag(FAILURE.get() != null));
     }

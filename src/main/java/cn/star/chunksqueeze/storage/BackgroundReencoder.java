@@ -247,26 +247,41 @@ public final class BackgroundReencoder implements AutoCloseable {
                     }
                     continue;
                 }
+                boolean rewrittenInBatch = false;
+                BooleanSupplier cancelled = () -> stopping || batch.job.cancelled;
                 try {
-                    BooleanSupplier cancelled = () -> stopping || batch.job.cancelled;
                     if (!cancelled.getAsBoolean()) {
-                        if (runner == null) batch.store.reencodeOrderedBatch(batch.job.key.regionKey, batch.region,
-                                batch.ordered, batch.options, cancelled);
+                        if (runner == null) rewrittenInBatch = batch.store.reencodeOrderedBatchWithResult(
+                                batch.job.key.regionKey, batch.region, batch.ordered, batch.options, cancelled);
                         else runner.run(batch.store, batch.job.key.regionKey, batch.region, batch.slots, batch.options, cancelled);
                     }
                 } catch (Throwable cause) {
                     fail(cause);
                 } finally {
+                    boolean finishedRegion;
+                    boolean shouldCompact = false;
                     synchronized (lock) {
                         activeJobs.remove(batch.job);
                         activeKeys.remove(batch.job.key);
-                        if (batch.job.pending.isEmpty()) jobs.remove(batch.job.key, batch.job);
-                        else if (jobs.get(batch.job.key) == batch.job) {
+                        if (rewrittenInBatch) batch.job.rewritten = true;
+                        finishedRegion = batch.job.pending.isEmpty();
+                        if (finishedRegion) {
+                            shouldCompact = batch.job.rewritten;
+                            jobs.remove(batch.job.key, batch.job);
+                        } else if (jobs.get(batch.job.key) == batch.job) {
                             // 一批完成后移到末尾，让其他区域也有机会领取。
                             jobs.remove(batch.job.key);
                             jobs.put(batch.job.key, batch.job);
                         }
                         lock.notifyAll();
+                    }
+                    // 释放队列锁后再整理碎片，避免与存储锁形成死锁环。
+                    if (runner == null && finishedRegion && shouldCompact && !cancelled.getAsBoolean()) {
+                        try {
+                            batch.store.compactAfterReencode(batch.job.key.regionKey, batch.region, cancelled);
+                        } catch (Throwable cause) {
+                            fail(cause);
+                        }
                     }
                 }
             }
@@ -351,6 +366,7 @@ public final class BackgroundReencoder implements AutoCloseable {
         private int head;
         private int size;
         private ChunkCodec.Options options;
+        private boolean rewritten;
         private volatile boolean cancelled;
 
         private Job(Key key, CompactRegionStore store, CompactRegion region, ChunkCodec.Options options) {

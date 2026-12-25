@@ -135,6 +135,7 @@ class CompactRegionTest {
             region.write(1, bytes(8192, 2), 2, 2);
             region.write(2, last, 2, 3);
             region.write(1, null, 0, 4);
+            region.flush();
             long before = Files.size(file);
             assertThrows(IOException.class, () -> CompactRegion.open(file, 0, 0, false));
             region.compact();
@@ -187,7 +188,7 @@ class CompactRegionTest {
             for (int slot = 0; slot < 1024; slot++) {
                 byte[] payload = slot % 3 == 0 ? null : bytes(1 + slot, slot);
                 builder.write(slot, payload, 1 + slot % 3, -slot);
-                if (payload != null) expectedSize += ((payload.length + 511L) / 512) * 512;
+                if (payload != null) expectedSize += ((payload.length + 63L) / 64) * 64;
             }
             assertThrows(IOException.class, () -> CompactRegion.open(file, 0, 0, false));
             assertArrayEquals(new byte[1024], read(file, 512, 1024));

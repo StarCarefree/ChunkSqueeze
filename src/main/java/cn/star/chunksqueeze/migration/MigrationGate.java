@@ -98,6 +98,18 @@ public final class MigrationGate {
         forget(storage.chunksqueeze$migrationFolder());
     }
 
+    public static Set<Path> registeredChunkFolders() {
+        Set<Path> folders = new LinkedHashSet<>();
+        synchronized (STORAGES) {
+            for (MigrationStorageAccess storage : STORAGES.keySet()) {
+                if (storage != null && storage.chunksqueeze$isChunkStorage()) {
+                    folders.add(storage.chunksqueeze$migrationFolder().toAbsolutePath().normalize());
+                }
+            }
+        }
+        return folders;
+    }
+
     private static void forget(Path folder) {
         Path key = folder.toAbsolutePath().normalize();
         synchronized (VERIFIED) { VERIFIED.keySet().removeIf(probe -> probe.folder.equals(key)); }

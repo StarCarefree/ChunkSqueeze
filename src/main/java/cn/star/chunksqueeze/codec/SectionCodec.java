@@ -96,7 +96,15 @@ public final class SectionCodec {
     }
 
     public static CompoundTag decode(CompoundTag stored, RegionStateDictionary dictionary) throws IOException {
-        if (!stored.contains(KEY)) return ChunkCodec.decode(stored, dictionary);
+        return decodeInternal(stored, dictionary, false);
+    }
+
+    public static CompoundTag decodeInPlace(CompoundTag stored, RegionStateDictionary dictionary) throws IOException {
+        return decodeInternal(stored, dictionary, true);
+    }
+
+    private static CompoundTag decodeInternal(CompoundTag stored, RegionStateDictionary dictionary, boolean inPlace) throws IOException {
+        if (!stored.contains(KEY)) return inPlace ? ChunkCodec.decodeInPlace(stored, dictionary) : ChunkCodec.decode(stored, dictionary);
         if (dictionary == null) throw new IOException("Region dictionary required for section references");
         synchronized (dictionary) {
             if (!stored.contains("Status", Tag.TAG_STRING) || stored.getString("Status").isEmpty()) {
@@ -140,15 +148,25 @@ public final class SectionCodec {
                 ids[i] = id;
             }
             if (in.available() != 0) throw new IOException("Trailing section payload data");
-            // 同一次状态解析合并区段展开计额，全部验证完成后才复制。
+            // 同一次状态解析合并区段展开计额，全部验证完成后才复制或就地移除标记。
             CompoundTag restored;
             if (stateStored.contains(ChunkCodec.KEY)) {
-                restored = ChunkCodec.decode(stateStored, dictionary, expanded, seen);
+                restored = ChunkCodec.decode(stateStored, dictionary, expanded, seen, inPlace);
+                if (inPlace) {
+                    stored.remove(KEY);
+                    stored.remove(ChunkCodec.KEY);
+                    restored = stored;
+                }
             } else {
                 if (NbtSize.rootWithout(stateStored, null, ChunkCodec.MAX_BYTES) + expanded > ChunkCodec.MAX_BYTES) {
                     throw new IOException("Restored chunk exceeds limit");
                 }
-                restored = stateStored.copy();
+                if (inPlace) {
+                    stored.remove(KEY);
+                    restored = stored;
+                } else {
+                    restored = stateStored.copy();
+                }
             }
             ListTag target = restored.getList("sections", Tag.TAG_COMPOUND);
             for (int i = 0; i < count; i++) target.set(indices[i], dictionary.copySection(ids[i]));

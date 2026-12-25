@@ -54,12 +54,12 @@ class MigrationParallelTest {
         for (Target target : targets) {
             assertFalse(Files.exists(target.folder.resolve("r.0.0.mca")));
             assertFalse(Files.exists(MigrationTransaction.pendingPath(target.folder, 0, 0)));
-            try (CompactRegion region = CompactRegion.open(target.folder.resolve("r.0.0.cqs"), 0, 0, false)) {
-                assertEquals(100, region.timestamp(0));
-                try (var input = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(region.read(0).payload())))) {
-                    assertEquals(target.expected, ChunkCodec.decode(NbtIo.read(input)));
+                try (CompactRegion region = CompactRegion.open(target.folder.resolve("r.0.0.cqs"), 0, 0, false)) {
+                    assertEquals(100, region.timestamp(0));
+                    var record = region.read(0);
+                    assertEquals(CompactRegion.CODEC_ZSTD, record.codec());
+                    assertEquals(target.expected, MigrationTransaction.readNbt(record.payload(), record.codec(), null, null));
                 }
-            }
         }
     }
     @Test
@@ -90,9 +90,8 @@ class MigrationParallelTest {
                     assertEquals(target.expected, NbtIo.read(input));
                 }
             } else try (CompactRegion region = CompactRegion.open(target.folder.resolve("r.0.0.cqs"), 0, 0, false)) {
-                try (var input = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(region.read(0).payload())))) {
-                    assertEquals(target.expected, ChunkCodec.decode(NbtIo.read(input)));
-                }
+                var record = region.read(0);
+                assertEquals(target.expected, MigrationTransaction.readNbt(record.payload(), record.codec(), null, null));
             }
         }
     }
